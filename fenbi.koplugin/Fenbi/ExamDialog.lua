@@ -229,6 +229,7 @@ function M.open_tree(on_changed)
                     key = key,
                     depth = depth,
                     path = path,
+                    has_arrow = has_arrow,
                     text = indent .. arrow .. tostring(node.name),
                 }
                 if kids and expanded[key] then
@@ -249,22 +250,31 @@ function M.open_tree(on_changed)
     local build_items  -- 先声明，供 on_node_tap 调用
 
     local function on_node_tap(entry)
+        -- 点按：只有不带 [+] / [-] 的叶子节点才进入选中确认；
+        -- 带箭头的分类节点点按不做任何事（交由长按展开 / 折叠）
+        if entry.has_arrow then
+            return
+        end
+        choose_leaf(entry.node, entry.path)
+    end
+
+    local function on_node_hold(entry)
+        -- 长按：带箭头的分类节点展开 / 折叠（未加载过则先请求子节点）
+        if not entry.has_arrow then
+            return
+        end
         local node = entry.node
         local key = entry.key
         local kids = children_of(node)
 
         if kids ~= nil then
-            -- 子节点已加载
             if #kids > 0 then
                 expanded[key] = not expanded[key]
                 menu:switchItemTable(nil, build_items(), -1)
-            else
-                choose_leaf(node, entry.path)
             end
             return
         end
 
-        -- 尚未加载：请求子节点；空数组说明当前节点本身就是可选考试
         local children, err = Ui.run_loading("正在加载子类别…", function()
             return Api.get_exam_children(node.examCategoryId)
         end)
@@ -275,10 +285,8 @@ function M.open_tree(on_changed)
         loaded[key] = true
         if #children > 0 then
             expanded[key] = true
-        else
-            choose_leaf(node, entry.path)
-            return
         end
+        -- 子节点为空时刷新后箭头消失，变为可点按选中的叶子节点
         menu:switchItemTable(nil, build_items(), -1)
     end
 
@@ -290,8 +298,9 @@ function M.open_tree(on_changed)
             items[#items + 1] = {
                 text = entry.text,
                 node = entry.node,
+                entry = entry,
                 has_children = true,
-                -- 点按类别节点会刷新目录（展开/折叠或加载子节点），保持菜单打开
+                -- 点按叶子会弹确认框，点按分类节点无动作；都保持菜单打开
                 keep_menu_open = true,
                 callback = function() on_node_tap(entry) end,
             }
@@ -312,12 +321,18 @@ function M.open_tree(on_changed)
 
     menu = Menu:new{
         title = "全部考试类别",
-        subtitle = "点按类别逐级展开，选中后确认切换",
+        subtitle = "点按叶子类别选中，长按分类展开 / 折叠",
         item_table = build_items(),
         is_borderless = true,
         covers_fullscreen = true,
         width = Device.screen:getWidth(),
         height = Device.screen:getHeight(),
+        onMenuHold = function(_, item)
+            if type(item) == "table" and item.entry then
+                on_node_hold(item.entry)
+            end
+            return true
+        end,
         close_callback = function()
             UIManager:close(menu)
         end,
