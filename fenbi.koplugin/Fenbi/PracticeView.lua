@@ -21,6 +21,8 @@ local ButtonTable = require("ui/widget/buttontable")
 local Device = require("device")
 local Screen = Device.screen
 local logger = require("logger")
+local ok_ffiutil, FFIUtil = pcall(require, "ffi/util")
+if not ok_ffiutil then FFIUtil = nil end
 
 local State = require("Fenbi/State")
 local Api = require("Fenbi/Api")
@@ -133,6 +135,27 @@ local function letters_to_choice(letters)
         out[#out + 1] = tostring(string.byte(c) - 65)
     end
     return table.concat(out, ",")
+end
+
+-- 单题用时上限（秒）：超过即按上限计，避免设备休眠 / 挂起的时间被算进做题用时
+local MAX_QUESTION_TIME = 600
+
+local function clamp_question_time(t)
+    t = math.floor(tonumber(t) or 1)
+    if t < 1 then t = 1 end
+    if t > MAX_QUESTION_TIME then t = MAX_QUESTION_TIME end
+    return t
+end
+
+-- 单题作答同步载荷（key 用题目 globalId，choice 为 0 基下标，time 为本题用时秒数）
+local function answer_item(q, ans)
+    local key = q.globalId or q.key
+    if key == nil or tostring(key) == "" then return nil end
+    return {
+        key = key,
+        time = clamp_question_time(q.time),
+        answer = { choice = letters_to_choice(ans), type = 201 },
+    }
 end
 
 local function option_is_correct(q, key)
@@ -312,8 +335,11 @@ function PracticeView:getText(images_shown_count)
     local lines = {}
     local answered, correct, wrong = 0, 0, 0
     for _, qq in ipairs(s.questions) do
-        local a = s.answers and s.answers[tostring(qq.index)]
-        if a and a ~= "" then
+        local idx = tostring(qq.index)
+        local a = s.answers and s.answers[idx]
+        -- 做题模式只统计「已确认答案」的题：仅选中选项但未点击确认不计入
+        local confirmed = s.mode == 151 or (s.checked and s.checked[idx] == true)
+        if a and a ~= "" and confirmed then
             answered = answered + 1
             local ok = is_correct(qq, a)
             if ok == true then correct = correct + 1 elseif ok == false then wrong = wrong + 1 end
@@ -769,6 +795,8 @@ function PracticeView:go(delta)
     local target = math.max(1, math.min(#s.questions, (s.index or 1) + delta))
     if target == s.index then return end
     s.index = target
+    -- 切到新题：重新开始计时（做题用时按题统计）
+    s.question_started_at = os.time()
     self:markFinishedIfDone()
     prefetch_images(s)
     self:persist()
@@ -784,38 +812,148 @@ function PracticeView:toggleOption(key)
     self:rebuild()
 end
 
+-- 收集作答载荷：only_q 为 nil 时收集全部已作答题目，否则只收集该题
+function PracticeView:answerPayload(only_q)
+    local s = self.session
+    local payload = {}
+    for _, q in ipairs(s.questions or {}) do
+        if only_q == nil or q == only_q then
+            local ans = s.answers and s.answers[tostring(q.index)]
+            if ans and ans ~= "" then
+                local item = answer_item(q, ans)
+                if item then payload[#payload + 1] = item end
+            end
+        end
+    end
+    return payload
+end
+
+-- 异步同步队列：确认答案后立即返回界面，由后台子进程按顺序把作答提交到服务端。
+-- 依赖 KOReader 的 fork（ffi/util.runInSubProcess）；当前环境不支持 fork 时退回同步执行。
+local sync_queue = {}
+local sync_pid = nil
+local sync_timer_scheduled = false
+local sync_can_fork = FFIUtil ~= nil and FFIUtil.runInSubProcess ~= nil
+    and FFIUtil.isSubProcessDone ~= nil
+
+local function sync_schedule(delay)
+    if sync_timer_scheduled then return end
+    sync_timer_scheduled = true
+    UIManager:scheduleIn(delay or 0.1, function()
+        sync_timer_scheduled = false
+        -- 回收已结束的子进程
+        if sync_pid and FFIUtil.isSubProcessDone(sync_pid) then
+            sync_pid = nil
+        end
+        if not sync_pid then
+            local job = table.remove(sync_queue, 1)
+            if job then
+                local pid = FFIUtil.runInSubProcess(function()
+                    Api.sync_answer(job.exercise, job.prefix, job.payload)
+                end)
+                if pid then
+                    sync_pid = pid
+                else
+                    -- fork 失败：退回同步提交，不影响本次作答
+                    Api.sync_answer(job.exercise, job.prefix, job.payload)
+                end
+            end
+        end
+        if sync_pid or #sync_queue > 0 then
+            sync_schedule(sync_pid and 0.3 or 0.1)
+        end
+    end)
+end
+
+-- 增量同步作答到粉笔服务端（尽力而为，失败只记日志，不打断本地刷题）
+-- only_q 只同步指定题；blocking=true 时同步执行（用于交卷前必须落地作答的场景）
+function PracticeView:syncAnswers(only_q, blocking)
+    local s = self.session
+    if s.mode == 151 or not s.exercise then return end
+    local payload = self:answerPayload(only_q)
+    if #payload == 0 then return end
+    local prefix = s.prefix or State.get("prefix", "xingce")
+    if blocking or not sync_can_fork then
+        Api.sync_answer(s.exercise, prefix, payload)
+        return
+    end
+    sync_queue[#sync_queue + 1] = {
+        exercise = s.exercise,
+        prefix = prefix,
+        payload = payload,
+    }
+    sync_schedule(0)
+end
+
+function PracticeView:allChecked(ignore_idx)
+    local s = self.session
+    if type(s.questions) ~= "table" or #s.questions == 0 then return false end
+    if type(s.checked) ~= "table" then return false end
+    for _, q in ipairs(s.questions) do
+        local idx = tostring(q.index)
+        if idx ~= ignore_idx and not s.checked[idx] then return false end
+    end
+    return true
+end
+
+-- 整组题全部确认后再交卷：保证粉笔端记录包含全部作答（而不是只到第一题）
+function PracticeView:submitIfComplete()
+    local s = self.session
+    if s.mode == 151 or s.submitted or not s.exercise then return end
+    if not self:allChecked() then return end
+    local prefix = s.prefix or State.get("prefix", "xingce")
+    local ok, err = Ui.run_loading("正在交卷…", function()
+        -- 丢弃本练习尚未发出的异步同步任务，改为一次性同步提交全部作答后再交卷
+        for i = #sync_queue, 1, -1 do
+            if sync_queue[i].exercise == s.exercise then
+                table.remove(sync_queue, i)
+            end
+        end
+        self:syncAnswers(nil, true)
+        return Api.submit_exercise(s.exercise, prefix)
+    end)
+    if ok then
+        s.submitted = true
+        State.debug_log("exercise submitted: key=%s", tostring(s.key))
+    else
+        State.debug_log("submit exercise failed: %s", tostring(err))
+    end
+    self:persist()
+end
+
+-- 兼容旧会话（旧版做题模式创建的是网页「做题」练习，静态数据里没有答案与解析）：
+-- 需要先交卷再取整份解析，因此只在整组题全部确认后才走这条兜底路径。
 function PracticeView:ensureSolutions()
     local s = self.session
-    if s.solutions_loaded then return true end
+    local missing = false
+    for _, q in ipairs(s.questions) do
+        if q.answer == nil then missing = true; break end
+    end
+    if not missing then
+        s.solutions_loaded = true
+        return true
+    end
+
     local prefix, key = s.prefix, s.key
+    -- 兜底：网页端需先交卷才能看解析。仅在整组题全部确认后才交卷，
+    -- 防止刚答第一题就提前交卷，导致后面题目都显示未作答。
+    local cur = self:current()
+    if not self:allChecked(cur and tostring(cur.index) or nil) then
+        return nil, "获取答案与解析失败，请稍后重试"
+    end
+    local submitted, serr = Ui.run_loading("正在提交答卷…", function()
+        self:syncAnswers(nil, true)
+        return Api.submit_exercise(s.exercise, prefix)
+    end)
+    if not submitted then
+        State.debug_log("fallback submit failed: %s", tostring(serr))
+    else
+        s.submitted = true
+    end
     local sol, err = Ui.run_loading("正在获取答案与解析…", function()
         local r, e = Api.get_solution(prefix, key)
         return r, e
     end)
-    if not sol and s.exercise then
-        -- 网页端需先交卷才能看解析：尽力同步作答并交卷后重试
-        Ui.run_loading("正在提交答卷…", function()
-            local payload = {}
-            for _, q in ipairs(s.questions) do
-                local ans = s.answers and s.answers[tostring(q.index)]
-                if ans and ans ~= "" then
-                    payload[#payload + 1] = {
-                        key = q.globalId or q.key,
-                        time = 1,
-                        answer = { choice = letters_to_choice(ans), type = 201 },
-                    }
-                end
-            end
-            if #payload > 0 then
-                Api.sync_answer(s.exercise, prefix, payload)
-            end
-            return Api.submit_exercise(s.exercise, prefix)
-        end)
-        sol, err = Ui.run_loading("正在获取答案与解析…", function()
-            local r, e = Api.get_solution(prefix, key)
-            return r, e
-        end)
-    end
     if not sol then
         return nil, err or "获取解析失败"
     end
@@ -864,17 +1002,33 @@ function PracticeView:checkCurrent()
     if not ans or ans == "" then
         return Ui.info("请先选择答案", 2)
     end
-    if not s.solutions_loaded and q.answer == nil then
-        local ok, err = self:ensureSolutions()
+    -- 本题用时（秒）：从显示本题到确认答案；切题 / 重做时重置
+    local now = os.time()
+    local started = tonumber(s.question_started_at)
+    local elapsed = started and (now - started) or 1
+    q.time = clamp_question_time(elapsed)
+    if q.answer == nil then
+        -- 旧会话兜底：整组做完后交卷并取解析（新会话的背题静态数据自带答案与解析）
+        local ok, err = Ui.run_loading("正在获取答案与解析…", function()
+            self:syncAnswers(q, true)
+            return self:ensureSolutions()
+        end)
         if not ok then
+            -- 未确认成功：保留计时起点，下次点击继续累计
+            s.question_started_at = started
             return Ui.error("获取答案与解析失败：" .. tostring(err), 4)
         end
+    else
+        -- 每次确认都把本题作答增量同步到粉笔（网页背题模式的行为），静默进行不弹提示
+        self:syncAnswers(q)
     end
+    s.question_started_at = nil
     s.checked = s.checked or {}
     s.checked[idx] = true
     self:markFinishedIfDone()
     self:persist()
     self:rebuild()
+    self:submitIfComplete()
 end
 
 function PracticeView:redoCurrent()
@@ -883,6 +1037,9 @@ function PracticeView:redoCurrent()
     local idx = tostring(q.index)
     if s.answers then s.answers[idx] = nil end
     if s.checked then s.checked[idx] = nil end
+    -- 重做重新计时、清掉上次记录的本题用时
+    q.time = nil
+    s.question_started_at = os.time()
     -- 重做最后一题后本组回到「未刷完」状态
     local last = s.questions and s.questions[#s.questions]
     if s.mode ~= 151 and last and q.index == last.index then
@@ -899,6 +1056,8 @@ function PracticeView:continuePractice()
     if keypoint.id == nil then
         return Ui.error("缺少专项信息，无法继续练习", 4)
     end
+    -- 若上一组已全部做完但交卷失败，这里补一次
+    self:submitIfComplete()
     -- 按当前设置对同一专项重新组题（M.start 会保存新会话并打开新的刷题页）
     local view, err = M.start(prefix, keypoint, State.config())
     if not view then
@@ -912,6 +1071,7 @@ end
 
 -- 保存进度并返回专项目录
 function PracticeView:backToCatalog()
+    self:submitIfComplete()
     self:persist()
     UIManager:close(self)
     local ok, CatalogView = pcall(require, "Fenbi/CatalogView")
@@ -970,9 +1130,32 @@ function PracticeView:onScrollDown()
 end
 
 function PracticeView:onClose()
+    self:submitIfComplete()
     self:persist()
     UIManager:close(self)
     return true
+end
+
+-- 休眠期间暂停计时：唤醒后把计时起点顺延，避免把休眠时间算进本题用时
+function PracticeView:onSuspend()
+    local s = self.session
+    if type(s) ~= "table" or s.mode == 151 or s.submitted then return end
+    if s.question_started_at and not s.suspended_at then
+        s.suspended_at = os.time()
+    end
+end
+
+function PracticeView:onResume()
+    local s = self.session
+    if type(s) ~= "table" then return end
+    local paused = tonumber(s.suspended_at)
+    s.suspended_at = nil
+    if paused and s.question_started_at then
+        local gap = os.time() - paused
+        if gap > 0 then
+            s.question_started_at = s.question_started_at + gap
+        end
+    end
 end
 
 function PracticeView:onCloseWidget()
@@ -1006,6 +1189,12 @@ function M.open(session)
         if session.finished == nil and session_finished(session) then
             session.finished = true
         end
+        -- 进入页面开始为当前题计时（做题模式用于同步每题用时）；
+        -- 每次进入都重置起点，避免上次关闭 / 休眠期间的间隔被算进本题
+        if session.mode ~= 151 and not session.submitted then
+            session.question_started_at = os.time()
+            session.suspended_at = nil
+        end
     end
     -- 先把当前题图片缓存下来，页面构建时即可直接显示缩略图
     prefetch_images(session)
@@ -1023,8 +1212,10 @@ function M.start(prefix, keypoint, cfg)
     local limit = math.floor(tonumber(cfg.count) or 15)
     if limit < 1 then limit = 15 end
     if limit > 20 then limit = 20 end
+    -- 无论插件里选的是做题模式还是背题模式，底层都用网页「背题模式」（type=151）组题：
+    -- 只有这个模式的静态数据自带每道题的正确答案与解析，且练习本身带交卷地址。
     local params = {
-        type = (mode == 151) and 151 or 3,
+        type = Api.MODE_REMEMBER,
         keypointId = keypoint.id,
         limit = limit,
         exerciseTimeMode = 2,
@@ -1061,8 +1252,8 @@ function M.start(prefix, keypoint, cfg)
         return nil, "获取练习失败：" .. tostring(err2 or "未知错误")
     end
 
-    local display_type = (mode == 151) and "Memorize" or "Exercise"
-    local static_url = Api.resolve_static_url(exercise, prefix, mode == 151 and "solution" or "exercise")
+    local display_type = "Memorize"
+    local static_url = Api.resolve_static_url(exercise, prefix, "solution")
     if not static_url then
         return nil, "练习题目地址缺失"
     end
@@ -1074,7 +1265,7 @@ function M.start(prefix, keypoint, cfg)
         return nil, "加载题目失败：" .. tostring(err3 or "题目数据为空")
     end
 
-    local normalized, err4 = Parser.normalize(static, mode == 151)
+    local normalized, err4 = Parser.normalize(static, true)
     if not normalized then
         State.debug_log("normalize failed: %s", tostring(err4))
         return nil, "解析题目失败：" .. tostring(err4 or "格式异常")
@@ -1089,7 +1280,7 @@ function M.start(prefix, keypoint, cfg)
         index = 1,
         answers = {},
         checked = {},
-        solutions_loaded = (mode == 151),
+        solutions_loaded = true,
         questions = normalized.questions,
         exercise = {
             key = key,
@@ -1098,6 +1289,7 @@ function M.start(prefix, keypoint, cfg)
             name = exercise.name,
         },
         started_at = os.time(),
+        question_started_at = os.time(),
     }
     for _, q in ipairs(session.questions) do q.raw = nil end
     if #session.questions == 0 then

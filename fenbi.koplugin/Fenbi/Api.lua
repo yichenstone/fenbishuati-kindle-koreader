@@ -565,18 +565,34 @@ end
 -- 尽力把作答同步到服务端（失败不影响本地刷题）
 -- answers 为 [{key=globalId, time=秒, choice="0,2"}]（choice 为 0 基下标）
 function M.sync_answer(exercise, prefix, answers)
-    if type(exercise) ~= "table" or type(answers) ~= "table" or #answers == 0 then return end
+    if type(exercise) ~= "table" or type(answers) ~= "table" or #answers == 0 then
+        return nil, "没有可同步的作答"
+    end
     local url = exercise.updateUserAnswerUrl
     if type(url) ~= "string" or url == "" then
         local key = exercise.key
-        if type(key) ~= "string" or key == "" then return end
+        if type(key) ~= "string" or key == "" then return nil, "缺少练习标识" end
         url = TIKU_HOST .. "/combine/exercise/incrUpdate?key=" .. urlencode(key)
     end
     url = Http.normalize_url(url)
-    if not url then return end
+    if not url then return nil, "同步地址无效" end
     local sep = url:find("?", 1, true) and "&" or "?"
     url = url .. sep .. "routecs=" .. urlencode(prefix or State.get("prefix", "xingce"))
-    pcall(M.request, "POST", url, { json = answers, query = false })
+    local resp, err = M.request("POST", url, {
+        json = answers,
+        query = false,
+        block_timeout = 10,
+        total_timeout = 20,
+    })
+    if not resp then
+        State.debug_log("sync_answer failed: %s", tostring(err))
+        return nil, err
+    end
+    if type(resp) == "table" and resp.code ~= nil and resp.code ~= 1 then
+        State.debug_log("sync_answer rejected: code=%s msg=%s", tostring(resp.code), tostring(resp.msg))
+        return nil, resp.msg or ("错误码 " .. tostring(resp.code))
+    end
+    return true
 end
 
 function M.submit_exercise(exercise, prefix)
