@@ -301,12 +301,10 @@ local function prefetch_images(session)
         end
     end
     if #missing == 0 then return end
-    Ui.run_loading("正在加载题目图片…", function()
-        for _, url in ipairs(missing) do
-            Images.fetch(url, { block_timeout = 10, total_timeout = 20 })
-        end
-        return true
-    end)
+    -- 静默预取，不弹加载提示
+    for _, url in ipairs(missing) do
+        Images.fetch(url, { block_timeout = 10, total_timeout = 20 })
+    end
 end
 
 function PracticeView:getTitle()

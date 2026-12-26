@@ -261,7 +261,7 @@ function M.open(on_change)
 
         items[#items + 1] = {
             text = "出题模式：" .. mode_label(cfg.mode),
-            mandatory = "做题模式：选择答案后判分；背题模式：直接显示答案与解析",
+            mandatory = "做题判分 / 背题看解析",
             callback = function()
                 local next_value = (cfg.mode == 151) and 3 or 151
                 State.update_config({ mode = next_value })
@@ -272,7 +272,7 @@ function M.open(on_change)
 
         items[#items + 1] = {
             text = "出题年份：" .. year_label(cfg.yearScope),
-            mandatory = "仅推送所选年份范围内的题目",
+            mandatory = "只出所选年份的题",
             callback = function()
                 local options = {}
                 for _, y in ipairs(YEARS) do
@@ -288,7 +288,7 @@ function M.open(on_change)
 
         items[#items + 1] = {
             text = "出题难度：" .. difficulty_label(cfg),
-            mandatory = "只推送所选正确率范围内的试题",
+            mandatory = "按正确率区间筛题",
             callback = function()
                 local options = {}
                 local current = "__none__"
@@ -344,7 +344,7 @@ function M.open(on_change)
 
         items[#items + 1] = {
             text = "地区筛选：" .. region_label(cfg),
-            mandatory = "不限地区：所有地区题目都出现；屏蔽地区：已选地区的题目不再出现",
+            mandatory = "全部地区 / 屏蔽已选地区",
             callback = function()
                 local dialog
                 local buttons = {
@@ -384,7 +384,7 @@ function M.open(on_change)
         end
         items[#items + 1] = {
             text = "每组题量：" .. tostring(tonumber(cfg.count) or 15) .. " 题",
-            mandatory = "每次开始专项练习时生成的题目数量",
+            mandatory = "每次生成的题目数",
             callback = function()
                 open_choice_dialog("设置每组题量", count_options, tonumber(cfg.count) or 15, function(value)
                     State.update_config({ count = tonumber(value) or 15 })
@@ -400,7 +400,7 @@ function M.open(on_change)
         end
         items[#items + 1] = {
             text = "正文字体大小：" .. font_size_label(cfg),
-            mandatory = "题干与解析字号，A-/A+ 可调",
+            mandatory = "题干与解析字号",
             callback = function()
                 open_choice_dialog("设置正文字体大小", font_options, font_size_value(cfg), function(value)
                     State.update_config({ fontSize = tonumber(value) or 16 })
@@ -412,7 +412,7 @@ function M.open(on_change)
 
         items[#items + 1] = {
             text = "屏幕坏线避让：" .. (cfg.deadLineAvoid == true and "已开启" or "已关闭"),
-            mandatory = "坏线处留空白，正文左、面板右",
+            mandatory = "留空白避开坏线",
             callback = function()
                 State.update_config({ deadLineAvoid = (cfg.deadLineAvoid ~= true) })
                 if on_change then on_change() end
@@ -422,7 +422,7 @@ function M.open(on_change)
 
         items[#items + 1] = {
             text = "坏线位置：" .. percent(cfg.deadLineCenter or 0.605),
-            mandatory = "坏线中心位置（屏宽 %）",
+            mandatory = "屏宽百分比",
             callback = function()
                 local dlg
                 dlg = InputDialog:new{
@@ -451,7 +451,7 @@ function M.open(on_change)
 
         items[#items + 1] = {
             text = "中缝宽度：" .. percent(cfg.deadLineWidth or 0.11),
-            mandatory = "中缝宽度（屏宽 %）",
+            mandatory = "屏宽百分比",
             callback = function()
                 local dlg
                 dlg = InputDialog:new{
