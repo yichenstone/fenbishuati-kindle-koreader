@@ -713,6 +713,52 @@ function PracticeView:rebuild()
     end)
 end
 
+-- 本组题是否已刷完：
+--   做题模式 = 最后一题已确认答案（界面同步显示「继续练习 / 返回目录」）；
+--   背题模式 = 已翻到最后一题。
+-- 刷完后离开本组时清理题目图片；重复查看 / 新增练习时再按需重新下载。
+local function session_finished(s)
+    if type(s) ~= "table" or type(s.questions) ~= "table" or #s.questions == 0 then
+        return false
+    end
+    if s.mode == 151 then
+        return (s.index or 1) >= #s.questions
+    end
+    local checked = s.checked
+    if type(checked) ~= "table" then return false end
+    local last = s.questions[#s.questions]
+    return last ~= nil and checked[tostring(last.index)] == true
+end
+
+-- 一旦刷完就记住（之后回翻 / 重做仍算本组已完成，离开时照常清理）
+function PracticeView:markFinishedIfDone()
+    local s = self.session
+    if type(s) ~= "table" then return false end
+    if s.finished then return true end
+    if session_finished(s) then
+        s.finished = true
+        return true
+    end
+    return false
+end
+
+-- 清理本组题目图片缓存；若当前已有新的一组题，保留新组也会用到的图片
+function PracticeView:cleanupImages()
+    local s = self.session
+    if type(s) ~= "table" then return 0 end
+    local keep = nil
+    local current = State.get("session")
+    if type(current) == "table" and current ~= s then
+        keep = Images.session_urls(current)
+    end
+    local removed = Images.cleanup_session(s, keep)
+    removed = removed + Images.cleanup_cache(keep)
+    if removed > 0 then
+        State.debug_log("practice images cleaned: %d file(s), key=%s", removed, tostring(s.key))
+    end
+    return removed
+end
+
 function PracticeView:persist()
     local s = self.session
     State.set("session", s)
@@ -723,6 +769,7 @@ function PracticeView:go(delta)
     local target = math.max(1, math.min(#s.questions, (s.index or 1) + delta))
     if target == s.index then return end
     s.index = target
+    self:markFinishedIfDone()
     prefetch_images(s)
     self:persist()
     self:rebuild()
@@ -825,6 +872,7 @@ function PracticeView:checkCurrent()
     end
     s.checked = s.checked or {}
     s.checked[idx] = true
+    self:markFinishedIfDone()
     self:persist()
     self:rebuild()
 end
@@ -835,6 +883,11 @@ function PracticeView:redoCurrent()
     local idx = tostring(q.index)
     if s.answers then s.answers[idx] = nil end
     if s.checked then s.checked[idx] = nil end
+    -- 重做最后一题后本组回到「未刷完」状态
+    local last = s.questions and s.questions[#s.questions]
+    if s.mode ~= 151 and last and q.index == last.index then
+        s.finished = nil
+    end
     self:persist()
     self:rebuild()
 end
@@ -931,6 +984,10 @@ function PracticeView:onCloseWidget()
         pcall(self.scroll_text.free, self.scroll_text)
         self.scroll_text = nil
     end
+    -- 本组题已刷完：离开界面时清理该组下载的图片缓存，避免长期占用本地空间
+    if self.session and (self.session.finished or self:markFinishedIfDone()) then
+        pcall(self.cleanupImages, self)
+    end
     UIManager:setDirty(nil, function()
         return "ui", self[1].dimen
     end)
@@ -944,6 +1001,10 @@ function M.open(session)
     if type(session) == "table" and type(session.questions) == "table" then
         for _, q in ipairs(session.questions) do
             ensure_options(q)
+        end
+        -- 兼容旧会话：进入时补一次「是否已刷完」判断，离开时可正常触发清理
+        if session.finished == nil and session_finished(session) then
+            session.finished = true
         end
     end
     -- 先把当前题图片缓存下来，页面构建时即可直接显示缩略图
@@ -1044,7 +1105,14 @@ function M.start(prefix, keypoint, cfg)
         return nil, "题目数据为空（未解析到题目）"
     end
 
+    -- 新一组题即将开始：旧练习的图片缓存（与新组不共用的）一并清理
+    local prev_session = State.get("session")
+    local new_urls = Images.session_urls(session)
     State.set("session", session)
+    if type(prev_session) == "table" and prev_session ~= session then
+        pcall(Images.cleanup_session, prev_session, new_urls)
+        pcall(Images.cleanup_cache, new_urls)
+    end
     logger.info("[Fenbi] practice session created:", key, "questions:", #session.questions)
     local ok, view = pcall(M.open, session)
     if not ok or not view then

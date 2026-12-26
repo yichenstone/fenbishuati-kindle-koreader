@@ -160,6 +160,101 @@ function M.fetch(url, opts)
     return path
 end
 
+-- 收集某一组练习（session）所有题目涉及的图片 URL（去重、归一化）
+function M.session_urls(session)
+    local list, seen = {}, {}
+    if type(session) ~= "table" or type(session.questions) ~= "table" then
+        return list
+    end
+    for _, q in ipairs(session.questions) do
+        if type(q) == "table" and type(q.images) == "table" then
+            for _, url in ipairs(q.images) do
+                local nu = Http.normalize_url(url)
+                if nu and not seen[nu] then
+                    seen[nu] = true
+                    list[#list + 1] = nu
+                end
+            end
+        end
+    end
+    return list
+end
+
+local function normalize_url_set(urls)
+    local set = {}
+    for _, url in ipairs(urls or {}) do
+        local nu = Http.normalize_url(url)
+        if nu then set[nu] = true end
+    end
+    return set
+end
+
+-- 删除单个 URL 对应的所有缓存文件（不同扩展名都清掉），返回删除的文件数
+function M.remove_url(url)
+    url = Http.normalize_url(url)
+    if not url then return 0 end
+    local base = base_name(url)
+    local removed = 0
+    for _, ext in ipairs(SUPPORTED_EXTS) do
+        if os.remove(State.file_path(base .. "." .. ext)) then
+            removed = removed + 1
+        end
+    end
+    return removed
+end
+
+-- 清理一组 URL 的本地图片缓存；keep_urls 中的 URL 保留（新一组题可能共用）
+function M.cleanup_urls(urls, keep_urls)
+    local keep = normalize_url_set(keep_urls)
+    local removed = 0
+    for _, url in ipairs(urls or {}) do
+        local nu = Http.normalize_url(url)
+        if nu and not keep[nu] then
+            removed = removed + M.remove_url(nu)
+        end
+    end
+    return removed
+end
+
+-- 清理某组练习在本地缓存的全部题目图片
+function M.cleanup_session(session, keep_urls)
+    return M.cleanup_urls(M.session_urls(session), keep_urls)
+end
+
+local function get_lfs()
+    local ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if ok and lfs then return lfs end
+    local ok2, lfs2 = pcall(require, "lfs")
+    if ok2 and lfs2 then return lfs2 end
+    return nil
+end
+
+-- 清扫缓存目录里残留的 qimg_* 图片：keep_urls 对应的保留，其余全部删除。
+-- 返回删除的文件数；目录不可枚举（缺少 lfs）时静默返回 0。
+function M.cleanup_cache(keep_urls)
+    local keep_base = {}
+    for url in pairs(normalize_url_set(keep_urls)) do
+        keep_base[base_name(url)] = true
+    end
+    local lfs = get_lfs()
+    if not lfs then return 0 end
+    local dir = State.file_path(""):gsub("/+$", "")
+    local ok, iter, dir_obj = pcall(lfs.dir, dir)
+    if not ok then return 0 end
+    local removed = 0
+    for name in iter, dir_obj do
+        if type(name) == "string" and name:sub(1, 5) == "qimg_" then
+            local base = name:match("^(qimg_%x+)%.")
+            if base and not keep_base[base] then
+                if os.remove(dir .. "/" .. name) then
+                    removed = removed + 1
+                end
+            end
+        end
+    end
+    return removed
+end
+
 -- 批量获取，返回 { path1, path2, ... } 与第一个错误
 function M.fetch_many(urls)
     local paths, first_err = {}, nil

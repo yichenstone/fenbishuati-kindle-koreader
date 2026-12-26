@@ -8,6 +8,7 @@ local CatalogView = require("Fenbi/CatalogView")
 local SettingsDialog = require("Fenbi/SettingsDialog")
 local LoginDialog = require("Fenbi/LoginDialog")
 local PracticeView = require("Fenbi/PracticeView")
+local Images = require("Fenbi/Images")
 
 local Fenbi = WidgetContainer:extend{
     name = "粉笔刷题",
@@ -24,6 +25,19 @@ function Fenbi:init()
     if not dispatcher_registered then
         dispatcher_registered = true
         self:onDispatcherRegisterActions()
+    end
+    -- 启动兜底：上一组已完成练习若因异常退出没来得及清理，启动时补清图片缓存
+    local ok, removed = pcall(function()
+        local session = State.get("session")
+        if type(session) == "table" and session.finished == true then
+            local n = Images.cleanup_session(session)
+            n = n + Images.cleanup_cache(nil)
+            return n
+        end
+        return 0
+    end)
+    if ok and removed and removed > 0 then
+        State.debug_log("startup cleaned %d practice image file(s)", removed)
     end
 end
 
