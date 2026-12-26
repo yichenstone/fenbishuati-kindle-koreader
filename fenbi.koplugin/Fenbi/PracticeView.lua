@@ -90,9 +90,25 @@ local function is_correct(q, ans)
 end
 
 local function is_multi(q)
-    if q.qtype == 2 then return true end
+    -- 粉笔题型：2 = 多选题（兼容字符串 "2"）
+    if tonumber(q.qtype) == 2 then return true end
     if type(q.answer) == "string" and #sorted_choice(q.answer) > 1 then return true end
     return false
+end
+
+-- 题型文案：粉笔题型 1 单选 / 2 多选 / 3 不定项 / 5 判断
+local QTYPE_LABELS = {
+    [1] = "单选题",
+    [2] = "多选题",
+    [3] = "不定项选择题",
+    [5] = "判断题",
+}
+local function type_label(q)
+    local t = tonumber(q.qtype)
+    if t == 5 then return "判断题" end
+    if t and QTYPE_LABELS[t] then return QTYPE_LABELS[t] end
+    if is_multi(q) then return "多选题" end
+    return "单选题"
 end
 
 local function toggle_choice(cur, key, multi)
@@ -313,6 +329,7 @@ function PracticeView:getText(images_shown_count)
         lines[#lines + 1] = q.material
         lines[#lines + 1] = ""
     end
+    lines[#lines + 1] = "【" .. type_label(q) .. "】"
     if q.stem and q.stem ~= "" then
         lines[#lines + 1] = q.stem
     end
