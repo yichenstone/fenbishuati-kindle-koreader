@@ -11,7 +11,11 @@ local GestureRange = require("ui/gesturerange")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
+local HorizontalSpan = require("ui/widget/horizontalspan")
+local VerticalSpan = require("ui/widget/verticalspan")
 local ScrollTextWidget = require("ui/widget/scrolltextwidget")
+local ImageWidget = require("ui/widget/imagewidget")
+local CenterContainer = require("ui/widget/container/centercontainer")
 local TitleBar = require("ui/widget/titlebar")
 local ButtonTable = require("ui/widget/buttontable")
 local Device = require("device")
@@ -22,6 +26,8 @@ local State = require("Fenbi/State")
 local Api = require("Fenbi/Api")
 local Parser = require("Fenbi/Parser")
 local Ui = require("Fenbi/Ui")
+local Http = require("Fenbi/Http")
+local Images = require("Fenbi/Images")
 
 local M = {}
 
@@ -42,6 +48,32 @@ local PracticeView = InputContainer:extend{
     session = nil,
     covers_fullscreen = true,
 }
+
+local function scaled_by_size(n)
+    if Screen and Screen.scaleBySize then
+        return math.floor(Screen:scaleBySize(n))
+    end
+    return n
+end
+
+-- 可点击的图片缩略项：点一下放大查看该图片
+local ImageTap = InputContainer:extend{ align = "center" }
+
+function ImageTap:init()
+    self.ges_events = {
+        Tap = {
+            GestureRange:new{
+                ges = "tap",
+                range = function() return self.dimen end,
+            },
+        },
+    }
+end
+
+function ImageTap:onTap()
+    if self.callback then self.callback() end
+    return true
+end
 
 local function sorted_choice(s)
     s = tostring(s or ""):upper():gsub("[^A-Z]", "")
@@ -214,6 +246,30 @@ local function ensure_options(q)
     return q.options or {}
 end
 
+-- 预取当前题图片（仅下载尚未缓存的；同步执行带加载提示）
+local function prefetch_images(session)
+    if type(session) ~= "table" or type(session.questions) ~= "table" then return end
+    local q = session.questions[session.index or 1]
+    if not (q and type(q.images) == "table" and #q.images > 0) then return end
+    local missing, seen = {}, {}
+    for _, url in ipairs(q.images) do
+        if not Images.cached_path(url) then
+            local nu = Http.normalize_url(url)
+            if nu and not seen[nu] then
+                seen[nu] = true
+                missing[#missing + 1] = nu
+            end
+        end
+    end
+    if #missing == 0 then return end
+    Ui.run_loading("正在加载题目图片…", function()
+        for _, url in ipairs(missing) do
+            Images.fetch(url, { block_timeout = 10, total_timeout = 20 })
+        end
+        return true
+    end)
+end
+
 function PracticeView:getTitle()
     local s = self.session
     local name = s.title or "专项练习"
@@ -234,7 +290,7 @@ function PracticeView:adjustFontSize(delta)
     Ui.info("正文字号：" .. tostring(size), 1)
 end
 
-function PracticeView:getText()
+function PracticeView:getText(images_shown_count)
     local s = self.session
     local q = self:current()
     local lines = {}
@@ -289,9 +345,11 @@ function PracticeView:getText()
         end
     end
 
-    if q.images and #q.images > 0 then
+    if q.images and #q.images > 0 and (tonumber(images_shown_count) or 0) < #q.images then
         lines[#lines + 1] = ""
-        lines[#lines + 1] = string.format("（本题含 %d 张图片，可点“查看图片”）", #q.images)
+        lines[#lines + 1] = string.format(
+            "（本题含 %d 张图片，已加载 %d 张，其余加载失败，可点“查看图片”重试）",
+            #q.images, tonumber(images_shown_count) or 0)
     end
     return table.concat(lines, "\n")
 end
@@ -430,10 +488,139 @@ function PracticeView:panelWidth(width)
     return w
 end
 
+-- 屏幕坏线避让：把整行切成 [正文 | 空白中缝 | 控制面板] 三段，
+-- 让坏线正好落在空白中缝里，正文与按钮分列两侧互不遮挡。
+-- 关闭避让时退回原来的 [正文 | 控制面板] 两栏布局。
+function PracticeView:deadLineLayout(width)
+    local cfg = State.config()
+    if not (cfg and cfg.deadLineAvoid) then
+        local panel_w = self:panelWidth(width)
+        return math.max(80, width - panel_w), 0, panel_w
+    end
+    local function scaled(n)
+        if Screen.scaleBySize then return Screen:scaleBySize(n) end
+        return n
+    end
+    local center = tonumber(cfg.deadLineCenter) or 0.605
+    local gutter_ratio = tonumber(cfg.deadLineWidth) or 0.11
+    if center < 0.2 then center = 0.2 end
+    if center > 0.8 then center = 0.8 end
+    if gutter_ratio < 0.02 then gutter_ratio = 0.02 end
+    if gutter_ratio > 0.4 then gutter_ratio = 0.4 end
+    local half = gutter_ratio / 2
+    local min_body = scaled(160)
+    local min_panel = scaled(120)
+    local gutter_l = math.floor(width * (center - half))
+    local gutter_r = math.ceil(width * (center + half))
+    -- 极端窄屏下保证正文与面板都有可用宽度
+    if gutter_l < min_body then gutter_l = math.min(min_body, math.floor(width * 0.6)) end
+    if gutter_r > width - min_panel then gutter_r = math.max(width - min_panel, math.ceil(width * 0.4)) end
+    if gutter_r < gutter_l then gutter_l, gutter_r = gutter_r, gutter_l end
+    local body_w = math.max(80, gutter_l)
+    local panel_w = math.max(80, width - gutter_r)
+    local gutter_w = math.max(0, width - body_w - panel_w)
+    return body_w, gutter_w, panel_w
+end
+
+function PracticeView:currentImageEntries()
+    local q = self:current()
+    local entries = {}
+    if q and type(q.images) == "table" then
+        for _, url in ipairs(q.images) do
+            local path = Images.cached_path(url)
+            if path then
+                entries[#entries + 1] = { url = url, path = path }
+            end
+        end
+    end
+    return entries
+end
+
+-- 在当前题正文上方直接排布缩略图（点任意一张可放大查看）。
+-- 返回：装好的图片区 widget（无图/无可用缓存时为 nil）和它占用的高度。
+function PracticeView:buildImageArea(entries, avail_w, avail_h)
+    if type(entries) ~= "table" or #entries == 0 then return nil, 0 end
+    if avail_w < 80 or avail_h < 80 then return nil, 0 end
+    local gap = math.max(2, scaled_by_size(6))
+    local max_h = math.floor(avail_h * 0.42)
+    local n = #entries
+    local cols, cell_w, cell_h
+    if n == 1 then
+        cols = 1
+        cell_w = avail_w
+        cell_h = math.max(24, math.min(math.floor(avail_w * 0.75), max_h))
+    else
+        local min_cell = math.max(48, scaled_by_size(72))
+        cols = math.floor((avail_w + gap) / (min_cell + gap))
+        if cols < 1 then cols = 1 end
+        if cols > n then cols = n end
+        if cols > 4 then cols = 4 end
+        cell_w = math.floor((avail_w - gap * (cols - 1)) / cols)
+        local rows_n = math.ceil(n / cols)
+        cell_h = math.min(cell_w, scaled_by_size(120))
+        local total_tmp = rows_n * cell_h + gap * (rows_n - 1)
+        if total_tmp > max_h and rows_n > 0 then
+            local avail = max_h - gap * (rows_n - 1)
+            cell_h = math.max(24, math.floor(avail / rows_n))
+            cell_w = math.min(cell_w, math.max(cell_h, math.floor(cell_h * 1.6)))
+        end
+    end
+    local rows = math.ceil(n / cols)
+    local total_h = rows * cell_h + gap * (rows - 1)
+    local max_total = math.max(48, math.floor(avail_h * 0.5))
+    if total_h > max_total then
+        local avail = max_total - gap * (rows - 1)
+        cell_h = math.max(20, math.floor(avail / rows))
+        total_h = rows * cell_h + gap * (rows - 1)
+    end
+    if cell_h < 20 or cell_w < 20 then return nil, 0 end
+
+    local content = VerticalGroup:new{ align = "center" }
+    for r = 1, rows do
+        local row_tbl = { align = "center" }
+        local added = 0
+        for c = 1, cols do
+            local idx = (r - 1) * cols + c
+            if idx <= n then
+                if added > 0 then
+                    row_tbl[#row_tbl + 1] = HorizontalSpan:new{ width = gap }
+                end
+                local entry = entries[idx]
+                local tap = ImageTap:new{
+                    callback = function()
+                        self:showImage(entry.url)
+                    end,
+                }
+                tap[1] = ImageWidget:new{
+                    file = entry.path,
+                    width = cell_w,
+                    height = cell_h,
+                    scale_factor = 0,
+                    alpha = true,
+                    file_do_cache = false,
+                }
+                row_tbl[#row_tbl + 1] = tap
+                added = added + 1
+            end
+        end
+        content[#content + 1] = CenterContainer:new{
+            dimen = Geom:new{ w = avail_w, h = cell_h },
+            HorizontalGroup:new(row_tbl),
+        }
+        if r < rows then
+            content[#content + 1] = VerticalSpan:new{ width = gap }
+        end
+    end
+    return content, total_h
+end
+
 function PracticeView:buildContent()
     local width, height = self.screen_size.w, self.screen_size.h
+    local body_w, gutter_w, panel_w = self:deadLineLayout(width)
+    -- 标题栏保持全宽（关闭按钮固定在右上角），标题左对齐以避开坏线
     local title_bar = TitleBar:new{
         width = width,
+        align = "left",
         title = self:getTitle(),
         title_shrink_font_to_fit = true,
         close_callback = function() self:onClose() end,
@@ -441,26 +628,42 @@ function PracticeView:buildContent()
     }
     local sep_h = Size.line.thin
     local content_h = math.max(80, height - title_bar:getSize().h - sep_h)
-    local panel_w = self:panelWidth(width)
-    local body_w = math.max(80, width - panel_w)
 
+    local pad = self.padding
+    local avail_w = math.max(80, body_w - pad * 2)
+    local avail_h = math.max(60, content_h - pad * 2)
+    local entries = self:currentImageEntries()
+    local image_area, image_area_h = self:buildImageArea(entries, avail_w, avail_h)
+    local img_gap = image_area and math.max(2, scaled_by_size(6)) or 0
+    local text_h = math.max(60, avail_h - (image_area_h or 0) - img_gap)
+
+    if self.image_area and self.image_area.free then
+        pcall(self.image_area.free, self.image_area)
+    end
+    self.image_area = image_area
     if self.scroll_text and self.scroll_text.free then
         pcall(self.scroll_text.free, self.scroll_text)
     end
     self.scroll_text = ScrollTextWidget:new{
-        text = self:getText(),
+        text = self:getText(#entries),
         face = self:getFontFace(),
-        width = math.max(80, body_w - self.padding * 2),
-        height = math.max(60, content_h - self.padding * 2),
+        width = avail_w,
+        height = text_h,
         dialog = self,
         justified = false,
     }
+    local body_inner = VerticalGroup:new{ align = "left" }
+    if image_area then
+        body_inner[#body_inner + 1] = image_area
+        body_inner[#body_inner + 1] = VerticalSpan:new{ width = img_gap }
+    end
+    body_inner[#body_inner + 1] = self.scroll_text
     local body = FrameContainer:new{
         dimen = Geom:new{ w = body_w, h = content_h },
         background = Blitbuffer.COLOR_WHITE,
         bordersize = 0,
-        padding = self.padding,
-        self.scroll_text,
+        padding = pad,
+        body_inner,
     }
     local panel = FrameContainer:new{
         dimen = Geom:new{ w = panel_w, h = content_h },
@@ -472,12 +675,15 @@ function PracticeView:buildContent()
             self:buildPanel(math.max(80, panel_w - Size.padding.default * 2)),
         },
     }
+    -- 空白中缝：标准 spacer，坏线落在此列，不渲染任何文字或控件
+    local gutter = HorizontalSpan:new{ width = gutter_w }
     return VerticalGroup:new{
         align = "left",
         title_bar,
         HorizontalGroup:new{
             align = "top",
             body,
+            gutter,
             panel,
         },
     }
@@ -500,6 +706,7 @@ function PracticeView:go(delta)
     local target = math.max(1, math.min(#s.questions, (s.index or 1) + delta))
     if target == s.index then return end
     s.index = target
+    prefetch_images(s)
     self:persist()
     self:rebuild()
 end
@@ -647,39 +854,35 @@ function PracticeView:backToCatalog()
 end
 
 function PracticeView:showImage(url)
-    url = require("Fenbi/Http").normalize_url(url)
+    url = Http.normalize_url(url)
     if not url then return Ui.error("图片地址无效") end
-    local file = State.file_path("qimg.img")
-    local ok, err = Ui.run_loading("正在下载图片…", function()
-        local resp, e = require("Fenbi/Http").request({
-            url = url,
-            headers = {
-                ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                ["Referer"] = "https://www.fenbi.com/",
-            },
-            block_timeout = 20,
-            total_timeout = 60,
-        })
-        if not resp then return nil, e end
-        if resp.code ~= 200 then return nil, "HTTP " .. tostring(resp.code) end
-        local f = io.open(file, "wb")
-        if not f then return nil, "无法写入文件" end
-        f:write(resp.body)
-        f:close()
-        return true
-    end)
-    if not ok then
-        return Ui.error("图片下载失败：" .. tostring(err) .. "\n" .. url, 5)
+    local path = Images.cached_path(url)
+    local downloaded = false
+    if not path then
+        local ok, err = Ui.run_loading("正在下载图片…", function()
+            local p, e = Images.fetch(url)
+            if not p then return nil, e end
+            return p
+        end)
+        if not ok then
+            return Ui.error("图片下载失败：" .. tostring(err or "未知错误") .. "\n" .. url, 5)
+        end
+        path = ok
+        downloaded = true
     end
     local okv, ImageViewer = pcall(require, "ui/widget/imageviewer")
     if okv and ImageViewer then
-        local ok2, viewer = pcall(ImageViewer.new, ImageViewer, { file = file })
+        local ok2, viewer = pcall(ImageViewer.new, ImageViewer, { file = path })
         if ok2 and viewer then
+            if downloaded then
+                -- 图片刚下载成功：刷新正文，让缩略图直接显示出来
+                self:rebuild()
+            end
             UIManager:show(viewer)
             return
         end
     end
-    Ui.info("图片已保存到：\n" .. file, 5)
+    Ui.info("图片已保存到：\n" .. path, 5)
 end
 
 function PracticeView:onScrollUp()
@@ -703,6 +906,10 @@ function PracticeView:onClose()
 end
 
 function PracticeView:onCloseWidget()
+    if self.image_area and self.image_area.free then
+        pcall(self.image_area.free, self.image_area)
+        self.image_area = nil
+    end
     if self.scroll_text and self.scroll_text.free then
         pcall(self.scroll_text.free, self.scroll_text)
         self.scroll_text = nil
@@ -722,6 +929,8 @@ function M.open(session)
             ensure_options(q)
         end
     end
+    -- 先把当前题图片缓存下来，页面构建时即可直接显示缩略图
+    prefetch_images(session)
     local view = PracticeView:new{ session = session }
     -- 进入刷题页时做一次全屏完全刷新（full），清掉上一层菜单/页面留下的残影
     UIManager:show(view, "full")

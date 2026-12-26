@@ -400,13 +400,81 @@ function M.open(on_change)
         end
         items[#items + 1] = {
             text = "正文字体大小：" .. font_size_label(cfg),
-            mandatory = "刷题页题干与解析的字号；刷题页右上角面板的 A- / A+ 也可随时调整",
+            mandatory = "题干与解析字号，A-/A+ 可调",
             callback = function()
                 open_choice_dialog("设置正文字体大小", font_options, font_size_value(cfg), function(value)
                     State.update_config({ fontSize = tonumber(value) or 16 })
                     if on_change then on_change() end
                     refresh(-1)
                 end)
+            end,
+        }
+
+        items[#items + 1] = {
+            text = "屏幕坏线避让：" .. (cfg.deadLineAvoid == true and "已开启" or "已关闭"),
+            mandatory = "坏线处留空白，正文左、面板右",
+            callback = function()
+                State.update_config({ deadLineAvoid = (cfg.deadLineAvoid ~= true) })
+                if on_change then on_change() end
+                refresh(-1)
+            end,
+        }
+
+        items[#items + 1] = {
+            text = "坏线位置：" .. percent(cfg.deadLineCenter or 0.605),
+            mandatory = "坏线中心位置（屏宽 %）",
+            callback = function()
+                local dlg
+                dlg = InputDialog:new{
+                    title = "设置坏线位置",
+                    description = "输入坏线中心位置（占屏幕宽度的百分比，不含机身边框），例如 61",
+                    input = tostring(math.floor((tonumber(cfg.deadLineCenter) or 0.605) * 100 + 0.5)),
+                    input_type = "string",
+                    buttons = { {
+                        { text = "取消", callback = function() UIManager:close(dlg) end },
+                        { text = "确定", is_enter_default = true, callback = function()
+                            local n = tonumber(dlg:getInputText())
+                            if not n or n < 20 or n > 80 then
+                                return Ui.error("请输入 20~80 之间的百分比")
+                            end
+                            UIManager:close(dlg)
+                            State.update_config({ deadLineCenter = n / 100 })
+                            if on_change then on_change() end
+                            refresh(-1)
+                        end },
+                    } },
+                }
+                UIManager:show(dlg)
+                dlg:onShowKeyboard()
+            end,
+        }
+
+        items[#items + 1] = {
+            text = "中缝宽度：" .. percent(cfg.deadLineWidth or 0.11),
+            mandatory = "中缝宽度（屏宽 %）",
+            callback = function()
+                local dlg
+                dlg = InputDialog:new{
+                    title = "设置中缝宽度",
+                    description = "输入空白中缝占屏幕宽度的百分比（2~40），例如 11",
+                    input = tostring(math.floor((tonumber(cfg.deadLineWidth) or 0.11) * 100 + 0.5)),
+                    input_type = "string",
+                    buttons = { {
+                        { text = "取消", callback = function() UIManager:close(dlg) end },
+                        { text = "确定", is_enter_default = true, callback = function()
+                            local n = tonumber(dlg:getInputText())
+                            if not n or n < 2 or n > 40 then
+                                return Ui.error("请输入 2~40 之间的百分比")
+                            end
+                            UIManager:close(dlg)
+                            State.update_config({ deadLineWidth = n / 100 })
+                            if on_change then on_change() end
+                            refresh(-1)
+                        end },
+                    } },
+                }
+                UIManager:show(dlg)
+                dlg:onShowKeyboard()
             end,
         }
 

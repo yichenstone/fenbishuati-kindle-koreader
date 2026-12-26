@@ -53,7 +53,7 @@ function M.html_to_text(html)
     local images = {}
     local s = html
     s = s:gsub("<%s*img[^>]-src%s*=%s*[\"']([^\"']+)[\"'][^>]*>", function(src)
-        images[#images + 1] = src
+        images[#images + 1] = M.decode_entities(src)
         return " [图] "
     end)
     s = s:gsub("<%s*img[^>]*>", " [图] ")
@@ -284,16 +284,26 @@ local function build_material_map(static)
             if type(m) == "table" then
                 local content = m.content or m.materialContent or m.contentHtml or m.text
                 if type(content) == "string" then
-                    local txt = M.html_to_text(content)
-                    if m.id ~= nil then map[tostring(m.id)] = txt end
-                    if m.materialId ~= nil then map[tostring(m.materialId)] = txt end
-                    if m.key ~= nil then map[tostring(m.key)] = txt end
-                    map[i] = txt
+                    local txt, imgs = M.html_to_text(content)
+                    local entry = { text = txt, images = imgs }
+                    if m.id ~= nil then map[tostring(m.id)] = entry end
+                    if m.materialId ~= nil then map[tostring(m.materialId)] = entry end
+                    if m.key ~= nil then map[tostring(m.key)] = entry end
+                    map[i] = entry
                 end
             end
         end
     end
     return map
+end
+
+local function add_images(target, seen, list)
+    for _, u in ipairs(list or {}) do
+        if type(u) == "string" and u ~= "" and not seen[u] then
+            seen[u] = true
+            target[#target + 1] = u
+        end
+    end
 end
 
 local function build_question(q, index, materials)
@@ -303,19 +313,27 @@ local function build_question(q, index, materials)
     local stem, stem_imgs = M.html_to_text(stem_html)
 
     local material = ""
+    local material_imgs = {}
     local mid = q.materialId or q.material_id or q.materialKey
     if mid ~= nil then
-        material = materials[tostring(mid)] or ""
+        local entry = materials[tostring(mid)]
+        if type(entry) == "table" then
+            material = entry.text or ""
+            material_imgs = entry.images or {}
+        end
     end
     if material == "" and type(q.material) == "table" then
-        material = M.html_to_text(q.material.content or q.material.text or "") or ""
+        local mtxt, mimgs = M.html_to_text(q.material.content or q.material.text or "")
+        material = mtxt or ""
+        material_imgs = mimgs or {}
     end
 
     local options = normalize_options(q)
-    local images = {}
-    for _, u in ipairs(stem_imgs) do images[#images + 1] = u end
+    local images, seen = {}, {}
+    add_images(images, seen, material_imgs)
+    add_images(images, seen, stem_imgs)
     for _, opt in ipairs(options) do
-        for _, u in ipairs(opt.images or {}) do images[#images + 1] = u end
+        add_images(images, seen, opt.images)
     end
 
     return {
@@ -328,6 +346,7 @@ local function build_question(q, index, materials)
         answer = normalize_answer(q),
         analysis = normalize_analysis(q),
         material = material,
+        material_images = material_imgs,
         images = images,
         raw = q,
     }
@@ -359,7 +378,19 @@ function M.normalize(static, want_solution)
                     if type(sub) == "table" then
                         local child = build_question(sub, #list + 1, materials)
                         if child.material == "" then
-                            child.material = item.material ~= "" and item.material or item.stem
+                            if item.material ~= "" then
+                                child.material = item.material
+                                local seen = {}
+                                for _, u in ipairs(child.images or {}) do seen[u] = true end
+                                for _, u in ipairs(item.material_images or {}) do
+                                    if not seen[u] then
+                                        seen[u] = true
+                                        child.images[#child.images + 1] = u
+                                    end
+                                end
+                            else
+                                child.material = item.stem
+                            end
                         end
                         list[#list + 1] = child
                     end

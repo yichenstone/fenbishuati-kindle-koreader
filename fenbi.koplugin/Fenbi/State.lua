@@ -21,6 +21,9 @@ local DEFAULT_CONFIG = {
     excludeDistrictIds = {},
     quantityMode = "global",
     fontSize = 16,            -- 刷题页正文字体大小（KOReader 字号，会按屏幕 DPI 缩放）
+    deadLineAvoid = false,    -- 屏幕坏线避让（默认关闭）：在坏线处留空白中缝，正文与面板分列两侧
+    deadLineCenter = 0.605,   -- 坏线中心位置（占屏幕宽度的比例，0~1）
+    deadLineWidth = 0.11,     -- 空白中缝宽度（占屏幕宽度的比例，0~1），中缝 = center±width/2
 }
 
 local DEFAULT_DATA = {
@@ -109,6 +112,10 @@ function M.load()
         local cfg = default_config()
         for k, v in pairs(data.config) do
             if cfg[k] ~= nil or k == "excludeDistrictIds" then cfg[k] = v end
+        end
+        -- 兼容旧版以半宽保存的避让带：deadLineHalf -> deadLineWidth
+        if data.config.deadLineWidth == nil and tonumber(data.config.deadLineHalf) then
+            cfg.deadLineWidth = tonumber(data.config.deadLineHalf) * 2
         end
         if type(cfg.excludeDistrictIds) ~= "table" then cfg.excludeDistrictIds = {} end
         data.config = cfg
